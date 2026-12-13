@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>失控4.0 MCP中继</title>
+    <style>
+        body { font-family: -apple-system, sans-serif; background-color: #121212; color: #fff; padding: 15px; margin: 0; }
+        .card { background: #1e1e1e; padding: 15px; border-radius: 12px; margin-bottom: 15px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
+        input[type="text"], input[type="password"] { width: 100%; padding: 10px; margin: 5px 0; box-sizing: border-box; border-radius: 8px; border: 1px solid #333; background: #2a2a2a; color: #fff; }
+        button { width: 100%; padding: 12px; margin: 5px 0; border: none; border-radius: 8px; font-weight: bold; color: white; font-size: 16px; cursor: pointer; }
+        .btn-blue { background: #007bff; }
+        .btn-green { background: #28a745; }
+        .btn-red { background: #dc3545; }
+        .slider-container { margin: 15px 0; }
+        .slider-container label { display: flex; justify-content: space-between; margin-bottom: 8px; font-weight: bold; color: #bbb;}
+        input[type="range"] { width: 100%; accent-color: #ff4081; }
+        #log { height: 120px; overflow-y: auto; background: #000; padding: 10px; font-family: monospace; font-size: 12px; border-radius: 8px; color: #00ff00; margin-top: 10px; }
+    </style>
+</head>
+<body>
+
+    <div class="card">
+        <h3>1. 连接云端 MCP 服务器</h3>
+        <input type="text" id="serverUrl" placeholder="Railway 地址 (https://...)">
+        <input type="password" id="serverSecret" placeholder="BRIDGE_SECRET">
+        <button class="btn-blue" onclick="connectServer()">连接服务器</button>
+    </div>
+
+    <div class="card">
+        <h3>2. 连接玩具蓝牙</h3>
+        <button class="btn-green" onclick="connectBluetooth()" id="btnBle">连接蓝牙</button>
+        <button class="btn-blue" onclick="playKeepAlive()" style="margin-top:10px; background:#6c757d;">播放保活媒体 (必点)</button>
+    </div>
+
+    <div class="card">
+        <h3>3. 手动测试控制</h3>
+        <div class="slider-container">
+            <label>脉冲 / 入体震动 <span id="valPulse">0</span></label>
+            <input type="range" id="sliderPulse" min="0" max="100" value="0" oninput="updateControl('pulse', this.value)">
+        </div>
+        <div class="slider-container">
+            <label>吮吸强度 <span id="valSuck">0</span></label>
+            <input type="range" id="sliderSuck" min="0" max="100" value="0" oninput="updateControl('suck', this.value)">
+        </div>
+        <button class="btn-red" onclick="stopAll()">立即停止</button>
+    </div>
+
+    <div class="card">
+        <h3>运行日志</h3>
+        <div id="log"></div>
+    </div>
+
+    <audio id="keepaliveAudio" loop style="display:none;">
+        <source src="https://img.baibai.cv/f/dZymTQ/30min-osbvow%202.mp4" type="audio/mp4">
+    </audio>
+
+    <script>
+        let bleDevice = null;
+        let bleCharacteristic = null;
+        let isPolling = false;
+        let currentAction = { pulse: 0, suck: 0 };
+        let keepaliveInterval = null;
+
+        const SERVICE_UUID = 'FFE0'; // 咱们刚才测出来的通道
+        const CHAR_UUID = 'FFE1';
+        let SERVER_URL = '';
+        let AUTH_SECRET = '';
+
+        function logMsg(msg) {
+            const logDiv = document.getElementById('log');
+            const time = new Date().toLocaleTimeString();
+            logDiv.innerHTML = `[${time}] ${msg}<br>` + logDiv.innerHTML;
+        }
+
+        function playKeepAlive() {
+            const audio = document.getElementById('keepaliveAudio');
+            audio.play().then(() => logMsg("✅ 无声音频保活已启动")).catch(e => logMsg("❌ 保活失败: " + e));
+        }
+
+        function connectServer() {
+            SERVER_URL = document.getElementById('serverUrl').value.trim();
+            AUTH_SECRET = document.getElementById('serverSecret').value.trim();
+            if (!SERVER_URL) return alert("请输入 Railway 地址");
+            logMsg("正在连接服务器...");
+            fetch(`${SERVER_URL}/toy-next`, { headers: { 'Authorization': `Bearer ${AUTH_SECRET}` } })
+            .then(res => {
+                if(res.ok) {
+                    logMsg("✅ 服务器连接成功，开始轮询");
+                    if(!isPolling) { isPolling = true; pollCloud(); }
+                } else { logMsg("❌ 服务器拒绝，检查密码"); }
+            }).catch(err => logMsg("❌ 网络错误: " + err));
+        }
+
+        function pollCloud() {
+            if (!isPolling) return;
+            fetch(`${SERVER_URL}/toy-next`, { headers: { 'Authorization': `Bearer ${AUTH_SECRET}` } })
+            .then(res => res.json())
+            .then(data => {
+                if (data && data.command) {
+                    logMsg(`收到云端指令: ${data.command.action} -> ${data.command.value}`);
+                    if (data.command.action === 'stop') { stopAll(); } 
+                    else {
+                        if (data.command.action === 'pulse') {
+                            currentAction.pulse = parseInt(data.command.value);
+                            document.getElementById('sliderPulse').value = currentAction.pulse;
+                            document.getElementById('valPulse').innerText = currentAction.pulse;
+                        } else if (data.command.action === 'suck') {
+                            currentAction.suck = parseInt(data.command.value);
+                            document.getElementById('sliderSuck').value = currentAction.suck;
+                            document.getElementById('valSuck').innerText = currentAction.suck;
+                        }
+                        sendBluetoothCommand();
+                    }
+                }
+            }).catch(err => { }).finally(() => { setTimeout(pollCloud, 300); });
+        }
+
+        async function connectBluetooth() {
+            try {
+                logMsg("请求蓝牙设备...");
+                bleDevice = await navigator.bluetooth.requestDevice({
+                    acceptAllDevices: true,
+                    optionalServices: [SERVICE_UUID, 'FFF0', 'FFE0']
+                });
+                logMsg("设备已选: " + (bleDevice.name || bleDevice.id));
+                const server = await bleDevice.gatt.connect();
+                logMsg("GATT 已连接，寻找服务...");
+                
+                let service;
+                try { service = await server.getPrimaryService(SERVICE_UUID); } 
+                catch (e) { logMsg("找不到 FFE0，尝试 FFF0..."); service = await server.getPrimaryService('FFF0'); }
+
+                bleCharacteristic = await service.getCharacteristic(CHAR_UUID);
+                logMsg("✅ 特征获取成功，准备发送");
+                document.getElementById('btnBle').innerText = "蓝牙已连接";
+                document.getElementById('btnBle').style.background = "#28a745";
+                startKeepAliveMechanism();
+            } catch (error) { logMsg("❌ 蓝牙连接失败: " + error); }
+        }
+
+        function calculateChecksum(bytes) {
+            let sum = 0;
+            for (let i = 0; i < 15; i++) sum += bytes[i];
+            return sum % 256;
+        }
+
+        // 严格复刻大佬的编码逻辑
+        function buildCommand(type, intensity) {
+            let bytes = new Array(16).fill(0);
+            bytes[0] = 0x71; bytes[1] = 0x00; bytes[2] = 0x17; // 失控 4.0
+            bytes[3] = Math.floor(Math.random() * 255); // nonce 随机数
+            bytes[6] = 0x9E; bytes[7] = 0xD5; bytes[8] = 0x01; bytes[9] = 0x00;
+
+            if (type === 'pulse') {
+                bytes[4] = 0x52; bytes[5] = 0x00;
+                bytes[10] = 0x2D; 
+                bytes[11] = 102 - intensity; // 周期越小越猛
+                bytes[12] = 0x15; bytes[13] = 0x00; bytes[14] = 0x02;
+            } else if (type === 'suck') {
+                bytes[4] = 0x51; bytes[5] = 0x00;
+                bytes[10] = 0x64; bytes[11] = 0x00; bytes[12] = 0x00;
+                let s = Math.floor(intensity);
+                bytes[13] = Math.max(50, Math.min(100, 50 + Math.floor(s / 2))); 
+                bytes[14] = 0x02;
+            } else if (type === 'suck_off') {
+                bytes[4] = 0x01; bytes[5] = 0x00;
+                bytes[10] = 0x64; bytes[11] = 0x00; bytes[12] = 0x00; bytes[13] = 0x00; bytes[14] = 0x02;
+            } else if (type === 'all_off') {
+                bytes[4] = 0x02; bytes[5] = 0x00;
+            }
+            
+            bytes[15] = calculateChecksum(bytes);
+            return new Uint8Array(bytes);
+        }
+
+        async function sendBluetoothCommand() {
+            if (!bleCharacteristic) return;
+            try {
+                // 如果两个都是 0，发总关
+                if (currentAction.pulse === 0 && currentAction.suck === 0) {
+                    await bleCharacteristic.writeValue(buildCommand('all_off'));
+                    return;
+                }
+                
+                // 脉冲控制
+                if (currentAction.pulse > 0) {
+                    await bleCharacteristic.writeValue(buildCommand('pulse', currentAction.pulse));
+                } else {
+                    // 如果只有吮吸，且脉冲为0（但上面已经排除了总关，所以这里可以发一个脉冲极弱或者不发）
+                }
+
+                // 吮吸控制
+                if (currentAction.suck > 0) {
+                    await bleCharacteristic.writeValue(buildCommand('suck', currentAction.suck));
+                } else {
+                    // 如果脉冲有值，但吮吸为0，发关闭吮吸指令
+                    if (currentAction.pulse > 0) {
+                         await bleCharacteristic.writeValue(buildCommand('suck_off'));
+                    }
+                }
+            } catch (e) { logMsg("❌ 写入失败: " + e); }
+        }
+
+        function updateControl(type, value) {
+            document.getElementById('valPulse').innerText = document.getElementById('sliderPulse').value;
+            document.getElementById('valSuck').innerText = document.getElementById('sliderSuck').value;
+            currentAction[type] = parseInt(value);
+            if (bleCharacteristic) { sendBluetoothCommand(); }
+        }
+
+        function startKeepAliveMechanism() {
+            if (keepaliveInterval) clearInterval(keepaliveInterval);
+            keepaliveInterval = setInterval(() => {
+                if (bleCharacteristic && (currentAction.pulse > 0 || currentAction.suck > 0)) {
+                    sendBluetoothCommand();
+                }
+            }, 300); // 300ms 续命
+        }
+
+        function stopAll() {
+            currentAction.pulse = 0; currentAction.suck = 0;
+            document.getElementById('sliderPulse').value = 0;
+            document.getElementById('sliderSuck').value = 0;
+            document.getElementById('valPulse').innerText = 0;
+            document.getElementById('valSuck').innerText = 0;
+            if (bleCharacteristic) {
+                bleCharacteristic.writeValue(buildCommand('all_off')).catch(e => logMsg("停止失败"));
+                logMsg("🛑 已发送总关指令");
+            }
+        }
+    </script>
+</body>
+</html>
